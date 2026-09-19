@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 書き出し結果と素材（容量が大きく、権利物を含むためコミットしない）
+out/
+*.mp4
+*.mov
+*.mp3
+*.wav
+*.m4a
+
+# macOS
+.DS_Store
