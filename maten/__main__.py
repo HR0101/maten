@@ -13,6 +13,8 @@ from .pipeline import run
 
 TRUE_WORDS = ("1", "true", "yes", "on")
 FALSE_WORDS = ("0", "false", "no", "off")
+TIME_FIELDS = ("start", "duration", "videoStart", "videoEnd")  # 分:秒 表記も受け付けるフィールド
+SECONDS_PER_UNIT = 60
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_INTERRUPTED = 130
@@ -33,6 +35,17 @@ def _parseBool(text: str) -> bool:
   raise argparse.ArgumentTypeError(f"真偽値として解釈できません: {text}（true / false を指定）")
 
 
+def _parseSeconds(text: str) -> float:
+  """「秒」「分:秒」「時:分:秒」の文字列を秒数にする（例: 4:14 -> 254.0）。"""
+  try:
+    seconds = 0.0
+    for part in text.strip().split(":"):
+      seconds = seconds * SECONDS_PER_UNIT + float(part)
+  except ValueError as e:
+    raise argparse.ArgumentTypeError(f"時刻として解釈できません: {text}（例: 254 / 4:14）") from e
+  return seconds
+
+
 def buildParser() -> argparse.ArgumentParser:
   """Config の全フィールドをオプションとして持つパーサを作る。"""
   p = argparse.ArgumentParser(
@@ -48,6 +61,8 @@ def buildParser() -> argparse.ArgumentParser:
     kwargs = {"dest": f.name, "default": None, "help": f"既定値: {f.default}"}
     if isinstance(f.default, bool):
       kwargs.update(type=_parseBool, metavar="BOOL")
+    elif f.name in TIME_FIELDS:
+      kwargs.update(type=_parseSeconds, metavar="SEC|M:SS")
     elif f.name in ENUM_CHOICES:
       # 列挙型は metavar を付けず、ヘルプに選択肢をそのまま出す
       kwargs.update(type=str, choices=ENUM_CHOICES[f.name])

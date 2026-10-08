@@ -10,7 +10,7 @@ from .errors import ConfigError
 
 # 列挙型パラメータの許容値
 ENUM_CHOICES = {
-  "fitMode": ("stretch", "loop", "none"),
+  "fitMode": ("edit", "stretch", "loop", "none"),
   "x264Preset": (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
@@ -19,12 +19,16 @@ ENUM_CHOICES = {
   "energyBand": ("low", "mid", "high", "onset"),
   "extendMode": ("forward", "both", "up", "out"),
   "colorMode": ("palette", "frame"),
+  "blendMode": ("lighten", "cover"),
 }
 
 # 数値パラメータの許容範囲 (下限, 上限)。None はその側に制限なし
 RANGE_RULES = {
   "fps": (0.0, None),
   "width": (0, None),
+  "start": (0.0, None),
+  "videoStart": (0.0, None),
+  "videoEnd": (0.0, None),
   "duration": (0.0, None),
   "cutThreshold": (0.0, 1.0),
   "crf": (0, 51),
@@ -41,20 +45,39 @@ RANGE_RULES = {
   "minScore": (0.0, 1.0),
   "dropAfter": (1, None),
   "angleReject": (0.0, None),
+  "minContrast": (0.0, 1.0),
+  "minEdgeStrength": (0.0, None),
+  "cannyLow": (0.0, None),
+  "cannyHigh": (0.0, None),
+  "minEndOpen": (0.0, 1.0),
+  "minSourceDetail": (0.0, None),
   "attack": (0.0, None),
   "decay": (0.0, None),
   "curve": (0.0, None),
   "stagger": (0.0, None),
   "energyFloor": (0.0, 1.0),
   "maxExtRel": (0.0, None),
-  "lenBias": (0.0, 1.0),
+  "extAspect": (0.0, None),
   "extJitter": (0.0, 1.0),
+  "minEdgeRel": (0.0, 1.0),
+  "minFaceRel": (0.0, 1.0),
+  "topRatio": (0.0, 1.0),
+  "stretchDepth": (0.0, None),
+  "smearInset": (0.0, None),
+  "tipFade": (0.0, 1.0),
+  "faceFeather": (0.0, None),
+  "outlineWidth": (0.0, None),
+  "outlineGain": (0.0, None),
+  "maxOverlap": (0.0, 1.0),
+  "faceMinWidth": (1.0, None),
+  "bandLengthRatio": (0.0, None),
+  "faceMaxRel": (0.0, None),
+  "faceMaxHeightRel": (0.0, 1.0),
   "lineWidth": (0.0, None),
-  "extrudeWidth": (0.0, None),
+  "lineAlpha": (0.0, 1.0),
   "baseAlpha": (0.0, 1.0),
   "saturation": (0.0, 1.0),
   "smear": (0.0, 1.0),
-  "smearInset": (0.0, None),
   "smearBoost": (0.0, None),
   "cover": (0.0, 1.0),
   "baseGain": (0.0, None),
@@ -63,6 +86,21 @@ RANGE_RULES = {
   "glowSpread": (0.0, None),
   "glowDiv": (1, None),
   "vignette": (0.0, 1.0),
+  "contrast": (0.0, None),
+  "gradeSaturation": (0.0, None),
+  "coolShadows": (0.0, 1.0),
+  "warmHighlights": (0.0, 1.0),
+  "grain": (0.0, 1.0),
+  "aberration": (0.0, None),
+  "exposurePump": (0.0, 1.0),
+  "dynamicRange": (0.0, 1.0),
+  "sharpen": (0.0, None),
+  "fadeIn": (0.0, None),
+  "fadeOut": (0.0, None),
+  "kenBurns": (0.0, 1.0),
+  "cutPunch": (0.0, 1.0),
+  "flashAmount": (0.0, 2.0),
+  "accentExt": (0.0, None),
   "zoomAmt": (0.0, None),
   "maxInstances": (1, None),
 }
@@ -76,8 +114,11 @@ class Config:
   out: str = "out.mp4"
   fps: float = 0.0            # 0 なら入力動画の fps を使う
   width: int = 0              # 0 なら原寸
-  duration: float = 0.0       # 0 なら音源の長さ
-  fitMode: str = "stretch"    # stretch=映像を音源の長さへ伸縮 / loop=繰り返す / none=そのまま
+  start: float = 0.0          # 書き出しを始める位置（音源の秒）。途中の場面だけ試し書きするとき用
+  duration: float = 0.0       # 書き出す長さ (秒)。0 なら start から音源の終わりまで
+  videoStart: float = 0.0     # 素材動画のうち使い始める位置 (秒)
+  videoEnd: float = 0.0       # 素材動画のうち使い終わる位置 (秒)。0 なら動画の終わりまで
+  fitMode: str = "edit"       # edit=曲の小節に合わせてショットを並べ替える / stretch=尺を伸縮 / loop / none
   stretchBlend: bool = True   # stretch 時に隣接フレームをクロスフェードして滑らかにする
   cutThreshold: float = 0.03  # シーンチェンジ判定の閾値（縮小画像の平均輝度差 0..1）。0 で無効
   autoLetterbox: bool = True  # 上下左右の黒帯を自動検出し、その境界を線として拾わない
@@ -90,8 +131,8 @@ class Config:
   beatOffset: float = 0.0     # 手動の同期補正 (秒)。正で映像側が遅れる
 
   # --- 線分検出 ---
-  procScale: float = 0.5      # 検出はこの倍率に縮小して行う（速度）
-  detectEvery: int = 2        # N フレームに 1 回だけ検出し、間はフローで運ぶ
+  procScale: float = 0.65     # 検出はこの倍率に縮小して行う（大きいほど正確、遅い）
+  detectEvery: int = 1        # N フレームに 1 回だけ検出し、間はフローで運ぶ（1 が最も正確）
   minLenRel: float = 0.030    # 検出する線分の最小長（検出画像の高さ比）
   maxTracks: int = 600
   matchDist: float = 14.0     # px（検出スケール基準）
@@ -101,6 +142,12 @@ class Config:
   minScore: float = 0.35
   dropAfter: int = 6
   angleReject: float = 0.0    # 0 より大きいと水平からこの角度 (rad) 以内の線を捨てる
+  minEdgeStrength: float = 18.0  # 辺に沿った勾配の強さの下限。何も無い水面や空の誤検出を捨てる
+  cannyLow: float = 80.0      # 線分検出（Canny）の下側しきい値。上げると弱い辺を拾わない
+  cannyHigh: float = 200.0    # 線分検出（Canny）の上側しきい値
+  minContrast: float = 0.10   # 辺の両側の明るさの差がこれ未満なら、外壁の模様とみなして捨てる
+  minEndOpen: float = 0.20    # 辺の端の先が建物の外へ抜けている度合いの下限。模様の途中から伸びるのを防ぐ
+  minSourceDetail: float = 10.0  # 引き伸ばす元の模様の濃さ（輝度のばらつき）の下限。水面や空だけの押し出しを防ぐ
 
   # --- アニメーション ---
   envShape: str = "spike"     # spike | hold | saw
@@ -112,30 +159,64 @@ class Config:
   energyBand: str = "low"     # low | mid | high | onset
 
   extendMode: str = "both"    # forward | both | up | out
-  maxExtRel: float = 0.35     # 画面高に対する最大伸長
-  lenBias: float = 0.5        # 元の線分長に比例させる度合い 0..1
-  extJitter: float = 0.6
+  extAspect: float = 1.0      # 伸ばす長さを面の幅の何倍にするか（1.0 で正方形に近い比率）
+  maxExtRel: float = 0.35     # 伸長の上限（画面高比）
+  extJitter: float = 0.25     # 線ごとに伸長をばらつかせる量 0..1
+  minEdgeRel: float = 0.04    # 伸ばす辺の長さの下限（画面高比）。短い辺は伸ばさない
+  minFaceRel: float = 0.0     # 伸ばす面の幅の下限（画面高比）。0 なら幅では捨てない
+
+  # --- ビルの面の押し出し ---
+  topRatio: float = 1.0       # 長い辺から順にこの割合だけを使う（1.0 で捉えた辺すべて）
+  stretchDepth: float = 0.0   # 伸びた部分に貼る外壁の奥行き (px)。0 なら辺の断面だけを線状に引き伸ばす
+  smearInset: float = 6.0     # 断面をサンプリングする、端点から内側へのオフセット (px)
+  tipFade: float = 0.15       # 伸びた部分の先端側のうち、フェードアウトさせる割合 0..1
+  faceFeather: float = 0.8    # 帯の縁をぼかす幅 (px)。小さいほど輪郭がくっきりする
+  outlineWidth: float = 1.5   # 帯の縁を明るくして輪郭を立てる幅 (px)。0 で無効
+  outlineGain: float = 1.7    # 縁を明るくする倍率
+  avoidOverlap: bool = True   # 伸びた面どうしが重ならないように、重なる側を描かない
+  maxOverlap: float = 0.1     # 許容する重なりの割合（自分の面積比）
+  faceMinWidth: float = 28.0  # 面の最小幅 (px)。細い面もこの幅まで広げて、伸びた形が細長くならないようにする
+  bandLengthRatio: float = 1.0  # 帯の幅を辺の長さのこの割合までは広げる（長い辺ほど大きな正方形になる）
+  faceMaxRel: float = 0.8     # 面の最大幅（辺の長さ比）
+  faceMaxHeightRel: float = 0.26  # 面の最大幅（画面高比）
 
   # --- 見た目 ---
   lineWidth: float = 2.2
-  extrudeWidth: float = 3.0
-  baseAlpha: float = 0.35
+  lineAlpha: float = 0.0      # 伸びた面に沿って光の線を重ねる強さ。0 で線を描かない
+  baseAlpha: float = 0.0      # 元の辺を光らせる強さ。0 で線を描かない
   hue: float = 0.52
   hueSpread: float = 0.16
   saturation: float = 0.65
   colorMode: str = "palette"  # palette | frame
 
-  smear: float = 1.0          # 1.0 で元映像のピクセルを引き伸ばす
-  smearInset: float = 8.0     # 断面をサンプリングする内側オフセット (px)
-  smearBoost: float = 1.25
-  cover: float = 1.0          # 押し出しが背景を隠す度合い
+  smear: float = 1.0          # 1.0 で面の色を元映像の模様そのものにする（0 で palette / frame の単色）
+  smearBoost: float = 1.45    # 伸びた面の明るさの倍率
+  blendMode: str = "lighten"  # lighten=元映像より明るい所だけ残す / cover=背景を隠して置き換える
+  cover: float = 1.0          # cover のときに背景を隠す度合い
 
-  baseGain: float = 0.85
+  baseGain: float = 0.95
   lineGain: float = 1.0
-  glowGain: float = 0.9
+  glowGain: float = 0.6
   glowSpread: float = 2.0
   glowDiv: int = 4
   vignette: float = 0.35
+
+  # --- 仕上げ（グレーディング）---
+  contrast: float = 1.10      # コントラスト。1.0 で無調整
+  gradeSaturation: float = 1.12   # 彩度。1.0 で無調整
+  coolShadows: float = 0.05   # 暗部を青緑へ寄せる量
+  warmHighlights: float = 0.04  # 明部を暖色へ寄せる量
+  grain: float = 0.030        # フィルムグレインの量
+  aberration: float = 0.8     # 画面端の色収差 (px)。拍で強まる
+  exposurePump: float = 0.10  # 拍に合わせた明るさの持ち上げ
+  dynamicRange: float = 0.40  # 盛り上がりで演出をどれだけ強弱させるか 0..1
+  sharpen: float = 0.25       # 元映像の輪郭を締める量
+  fadeIn: float = 1.5         # 冒頭の黒からの立ち上がり (秒)
+  fadeOut: float = 3.0        # 末尾の黒への落とし込み (秒)
+  kenBurns: float = 0.05      # 1 カットの間にゆっくり寄る量
+  cutPunch: float = 0.020     # カットの頭で軽く寄ってから落ち着く量
+  flashAmount: float = 0.45   # サビ頭などの段差で入れる閃光の強さ
+  accentExt: float = 1.6      # 段差の直後に伸びを何倍まで強めるか
   zoomAmt: float = 0.012      # ビートでの寄りパルス
 
   maxInstances: int = 40000
@@ -159,7 +240,7 @@ class Config:
 
   def validate(self) -> None:
     """列挙値と数値範囲を検査し、問題があればまとめて ConfigError を送出する。"""
-    problems = _enumProblems(self) + _rangeProblems(self)
+    problems = _enumProblems(self) + _rangeProblems(self) + _orderProblems(self)
     if problems:
       raise ConfigError("設定値が不正です:\n  - " + "\n  - ".join(problems))
 
@@ -234,4 +315,12 @@ def _rangeProblems(cfg: Config) -> list[str]:
       problems.append(f"{name}={value} は {low} 以上にしてください")
     if high is not None and value > high:
       problems.append(f"{name}={value} は {high} 以下にしてください")
+  return problems
+
+
+def _orderProblems(cfg: Config) -> list[str]:
+  """前後関係のあるパラメータの矛盾を列挙する。"""
+  problems = []
+  if cfg.videoEnd > 0 and cfg.videoEnd <= cfg.videoStart:
+    problems.append(f"videoEnd={cfg.videoEnd} は videoStart={cfg.videoStart} より後にしてください")
   return problems

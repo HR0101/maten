@@ -16,10 +16,12 @@ from tqdm import tqdm
 
 from . import audio as audioModule
 from .anim import beatEnvelope, buildInstances
-from .errors import EncodeError
+from .edit import buildEditPlan, describePlan
+from .errors import ConfigError, EncodeError
 from .lines import LineTracker
+from .music import analyzeStructure
 from .render import Renderer
-from .video import VideoSource, detectActiveArea, probeVideo, targetSize
+from .video import VideoSource, detectActiveArea, probeVideo, resolveClip, scanShots, targetSize
 
 AUDIO_BITRATE = "320k"
 FPS_MAX_DENOMINATOR = 1001      # 23.976 などを 24000/1001 の分数で ffmpeg に渡すため
@@ -27,6 +29,7 @@ MAX_ERROR_LOG_CHARS = 4000      # 例外メッセージに載せる ffmpeg ロ�
 PREVIEW_WINDOW = "Maten"
 PREVIEW_QUIT_KEYS = (27, ord("q"))
 PREVIEW_WAIT_MS = 1
+CUT_PUNCH_DECAY = 0.35          # カット頭の寄りが落ち着くまでの時定数 (秒)
 
 
 def _fpsText(fps: float) -> str:
@@ -41,7 +44,7 @@ def _ffmpegCommand(exe: str, cfg, width: int, height: int, fps: float) -> list[s
     exe, "-y", "-hide_banner", "-loglevel", "error",
     "-f", "rawvideo", "-pix_fmt", "rgb24",
     "-s", f"{width}x{height}", "-r", _fpsText(fps), "-i", "pipe:0",
-    "-i", cfg.audio,
+    "-ss", f"{cfg.start:.6f}", "-i", cfg.audio,
     "-map", "0:v:0", "-map", "1:a:0",
     # RGB -> YUV を BT.709 で変換し、そのことをタグにも書く（HD 素材の色ずれ防止）
     "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
@@ -104,14 +107,33 @@ class Encoder:
       raise EncodeError(f"ffmpeg が異常終了しました (code={code}):\n{message}")
 
 
-def _renderFrame(frameBgr, cut: bool, t: float, tracker, renderer, ana, cfg, size) -> np.ndarray:
+def _fadeAt(t: float, duration: float, cfg) -> float:
+  """冒頭と末尾の黒への溶け込みを 0..1 で返す。"""
+  fade = 1.0
+  if cfg.fadeIn > 0.0:
+    fade = min(fade, t / cfg.fadeIn)
+  if cfg.fadeOut > 0.0:
+    fade = min(fade, (duration - t) / cfg.fadeOut)
+  return float(np.clip(fade, 0.0, 1.0))
+
+
+def _renderFrame(frameBgr, cut: bool, t: float, tracker, renderer, ana, cfg, size,
+                 structure, progress: float, fade: float, sinceCut: float) -> np.ndarray:
   """1 フレーム分の線分追跡・インスタンス生成・描画を行う。"""
   rgb = cv2.cvtColor(frameBgr, cv2.COLOR_BGR2RGB)
   gray = cv2.cvtColor(frameBgr, cv2.COLOR_BGR2GRAY)
+  intensity = structure.intensityAt(t)
+  accent = structure.accentAt(t)
+  flash = structure.flashAt(t)
   tracks = tracker.update(gray, cut=cut)
-  extrude, glow = buildInstances(tracks, t, ana, cfg, size, rgb)
-  zoom = cfg.zoomAmt * float(beatEnvelope(t - cfg.beatOffset, ana.beats, cfg)[0])
-  return renderer.draw(rgb, extrude, glow, zoom=zoom)
+  faces, lines = buildInstances(tracks, t, ana, cfg, size, rgb,
+                                intensity=intensity, accent=accent)
+  beat = float(beatEnvelope(t - cfg.beatOffset, ana.beats, cfg)[0])
+  # 拍での寄りと、1 カットの間にゆっくり寄るケンバーンズを重ねる
+  punch = cfg.cutPunch * float(np.exp(-sinceCut / CUT_PUNCH_DECAY))
+  zoom = cfg.zoomAmt * beat * (0.4 + 0.6 * intensity) + cfg.kenBurns * progress + punch
+  return renderer.draw(rgb, faces, lines, zoom=zoom, beat=beat,
+                       intensity=intensity, time=t, flash=flash, fade=fade)
 
 
 def _showPreview(frameRgb: np.ndarray) -> bool:
@@ -121,48 +143,77 @@ def _showPreview(frameRgb: np.ndarray) -> bool:
   return key not in PREVIEW_QUIT_KEYS
 
 
-def _describeFit(info, audioDuration: float, duration: float, cfg) -> str:
-  """映像と音源の尺の合わせ方を説明する 1 行を作る。"""
+def _describeFit(info, clip, audioDuration: float, startFrame: int, frameCount: int, fps: float, cfg) -> str:
+  """使う映像の範囲、音源への尺の合わせ方、書き出す範囲を説明する 1 行を作る。"""
+  clipStart = clip.start / info.fps
+  clipLength = clip.count / info.fps
+  used = f"映像 {clipStart:.2f}s〜{clipStart + clipLength:.2f}s（{clipLength:.1f}s）"
+  span = f"出力 {startFrame / fps:.1f}s〜{(startFrame + frameCount) / fps:.1f}s（{frameCount} フレーム）"
   if cfg.fitMode == "stretch":
-    return f"stretch x{audioDuration / info.duration:.3f}（{info.duration:.1f}s -> {audioDuration:.1f}s）  出力 {duration:.1f}s"
-  return f"{cfg.fitMode}（映像 {info.duration:.1f}s）  出力 {duration:.1f}s"
+    return f"{used} を stretch x{audioDuration / clipLength:.3f} で {audioDuration:.1f}s へ  {span}"
+  return f"{used} を {cfg.fitMode}  {span}"
+
+
+def _outputRange(cfg, audioDuration: float, fps: float) -> tuple[int, int]:
+  """書き出す出力フレームの範囲を (開始フレーム, フレーム数) で返す。"""
+  totalFrames = int(round(audioDuration * fps))
+  startFrame = int(round(cfg.start * fps))
+  if startFrame >= totalFrames:
+    raise ConfigError(f"start={cfg.start}s が音源の長さ ({audioDuration:.1f}s) を超えています")
+  endFrame = totalFrames
+  if cfg.duration > 0:
+    endFrame = min(totalFrames, startFrame + int(round(cfg.duration * fps)))
+  return startFrame, endFrame - startFrame
 
 
 def run(cfg, preview: bool = False) -> None:
   """設定に従ってビジュアライザを実行する（preview=True ならウィンドウ表示のみ）。"""
   cfg.validate()
   ana = audioModule.analyze(cfg.audio, bpm=cfg.bpm, subdiv=cfg.subdiv)
+  structure = analyzeStructure(ana)
   print(f"[audio] tempo={ana.tempo:.1f} BPM  beats={ana.beats.size}  dur={ana.duration:.1f}s")
+  print(f"[audio] 小節={structure.bars.size}  盛り上がりの段差={structure.drops.size} 箇所")
 
   info = probeVideo(cfg.video)
   fps = cfg.fps if cfg.fps > 0 else info.fps
   size = targetSize(info, cfg.width)
-  # stretch の伸縮率は常に音源全体の長さで決め、duration は出力を途中で打ち切るためだけに使う
-  # （duration を短くして試し書きしても、本番と同じ位置関係の映像になる）
+  # stretch の伸縮率は常に音源全体の長さで決め、start / duration は書き出す範囲を切り出すためだけに使う
+  # （一部だけ試し書きしても、本番と同じ位置関係の映像になる）
   fitCount = int(round(ana.duration * fps))
-  duration = min(cfg.duration, ana.duration) if cfg.duration > 0 else ana.duration
-  frameCount = int(round(duration * fps))
-  area = detectActiveArea(info, size) if cfg.autoLetterbox else None
-  print(f"[video] {info.width}x{info.height}@{info.fps:.3f} -> {size[0]}x{size[1]}@{fps:.3f}  "
-        f"{_describeFit(info, ana.duration, duration, cfg)}  frames={frameCount}")
+  startFrame, frameCount = _outputRange(cfg, ana.duration, fps)
+  clip = resolveClip(info, cfg.videoStart, cfg.videoEnd, cfg.cutThreshold)
+  area = detectActiveArea(info, size, clip) if cfg.autoLetterbox else None
+  print(f"[video] {info.width}x{info.height}@{info.fps:.3f} -> {size[0]}x{size[1]}@{fps:.3f}")
+  print(f"[video] {_describeFit(info, clip, ana.duration, startFrame, frameCount, fps, cfg)}")
   if area is not None:
     print(f"[video] 黒帯を除いた有効領域: x={area[0]:.0f}..{area[2]:.0f} y={area[1]:.0f}..{area[3]:.0f}")
 
-  source = VideoSource(info, size, fps, fitCount, cfg)
+  plan = None
+  if cfg.fitMode == "edit":
+    shots = scanShots(info, clip, cfg.cutThreshold)
+    plan = buildEditPlan(structure, shots, fps, startFrame + frameCount)
+    print(f"[edit] ショット {len(shots)} 本  {describePlan(plan, fps)}")
+  source = VideoSource(info, clip, size, fps, fitCount, cfg, plan=plan)
   tracker = LineTracker(cfg, size, activeArea=area)
   renderer = None
   encoder = None
   finished = False
   written = 0
+  lastCut = startFrame / fps
   started = time.time()
   try:
+    source.seekOutput(startFrame)
     renderer = Renderer(size[0], size[1], cfg)
     encoder = None if preview else Encoder(cfg, size[0], size[1], fps)
     for i in tqdm(range(frameCount), unit="f", disable=preview):
       frameBgr, cut = source.read()
       if frameBgr is None:
         break
-      out = _renderFrame(frameBgr, cut, i / fps, tracker, renderer, ana, cfg, size)
+      t = (startFrame + i) / fps
+      if cut:
+        lastCut = t
+      out = _renderFrame(frameBgr, cut, t, tracker, renderer, ana, cfg, size,
+                         structure, source.progress, _fadeAt(t, ana.duration, cfg), t - lastCut)
       if preview:
         if not _showPreview(out):
           break
