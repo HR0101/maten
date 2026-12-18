@@ -39,16 +39,23 @@ class Analysis:
 
   def sample(self, name: str, t) -> np.ndarray:
     """帯域エネルギー（name="onset" ならオンセット強度）を任意時刻で線形補間して返す。"""
-    arr = self.onset if name == "onset" else self.bands[name]
+    arr = self.onset if name == "onset" else self.bands.get(name)
+    if arr is None or arr.size == 0 or self.times.size == 0:
+      return np.zeros_like(np.asarray(t, dtype=np.float32))
+    if arr.size == 1 or self.times.size == 1:
+      return np.full_like(np.asarray(t, dtype=np.float32), float(arr[0]))
     return np.interp(t, self.times, arr, left=arr[0], right=arr[-1])
 
 
 def _normalize(x: np.ndarray) -> np.ndarray:
   """上位パーセンタイルを 1 として 0..1 に正規化する。"""
-  ref = np.percentile(x, NORM_PERCENTILE)
-  if ref <= NORM_EPS:
-    return np.zeros_like(x)
-  return np.clip(x / ref, 0.0, 1.0)
+  if x.size == 0:
+    return np.zeros_like(x, dtype=np.float32)
+  clean = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+  ref = float(np.percentile(clean, NORM_PERCENTILE))
+  if not np.isfinite(ref) or ref <= NORM_EPS:
+    return np.zeros_like(clean, dtype=np.float32)
+  return np.clip(clean / ref, 0.0, 1.0)
 
 
 def _subdivide(beats: np.ndarray, n: int) -> np.ndarray:
@@ -69,62 +76,82 @@ def _loadAudio(path: str) -> tuple[np.ndarray, int]:
     raise AudioError(f"音源が見つかりません: {path}")
   try:
     y, sr = librosa.load(path, sr=SAMPLE_RATE, mono=True)
-  except Exception as e:  # librosa はデコーダごとに異なる例外を投げるためまとめて捕捉する
+  except Exception as e:
     raise AudioError(f"音源を読み込めません: {path} ({e})") from e
-  if y.size < N_FFT:
-    raise AudioError(f"音源が短すぎて解析できません: {path}")
-  return y, int(sr)
+  if y.size == 0:
+    raise AudioError(f"音源が空です: {path}")
+  return np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0), sr
 
 
 def _trackBeats(onsetEnv: np.ndarray, sr: int, bpm: float) -> tuple[float, np.ndarray]:
-  """オンセット包絡からビート時刻を求める。bpm > 0 ならテンポをその値に固定する。"""
-  # start_bpm は推定の初期値にすぎないので、倍テンポ・半テンポ誤検出を防ぐには bpm= で固定する
-  tempoArgs = {"bpm": bpm} if bpm > 0 else {"start_bpm": DEFAULT_START_BPM}
-  tempo, beatFrames = librosa.beat.beat_track(
-    onset_envelope=onsetEnv,
-    sr=sr,
-    hop_length=HOP_LENGTH,
-    trim=False,
-    **tempoArgs,
-  )
-  beats = librosa.frames_to_time(beatFrames, sr=sr, hop_length=HOP_LENGTH)
-  return float(np.atleast_1d(tempo)[0]), np.asarray(beats, dtype=np.float64)
+  """ビート時刻を推定し、必要ならテンポ (bpm) に合わせて等間隔化する。"""
+  try:
+    startBpm = bpm if bpm > 0 else DEFAULT_START_BPM
+    tempo, beatFrames = librosa.beat.beat_track(
+      onset_envelope=onsetEnv, sr=sr, hop_length=HOP_LENGTH, start_bpm=startBpm,
+    )
+    tempoVal = float(np.asarray(tempo).reshape(-1)[0]) if np.asarray(tempo).size else startBpm
+    if not np.isfinite(tempoVal) or tempoVal <= 0.0:
+      tempoVal = startBpm
+    beats = librosa.frames_to_time(beatFrames, sr=sr, hop_length=HOP_LENGTH)
+    beats = np.unique(beats[np.isfinite(beats)])
+  except Exception as e:
+    print(f"[warn] ビート検出に失敗したため等間隔フォールバックを使用します ({e})", file=sys.stderr)
+    tempoVal = bpm if bpm > 0 else DEFAULT_START_BPM
+    beats = np.empty(0, dtype=np.float64)
+
+  if bpm > 0 and beats.size >= 2:
+    step = 60.0 / bpm
+    t0 = float(beats[0])
+    tEnd = float(beats[-1])
+    beats = np.arange(t0, tEnd + step * 0.5, step, dtype=np.float64)
+    tempoVal = bpm
+  elif beats.size == 0:
+    step = 60.0 / max(1.0, tempoVal)
+    dur = float(onsetEnv.size * HOP_LENGTH) / float(sr)
+    beats = np.arange(0.0, max(step, dur), step, dtype=np.float64)
+  return tempoVal, beats
 
 
-def _bandEnergies(y: np.ndarray, sr: int) -> dict:
-  """帯域ごとの平均振幅を平滑化・正規化して返す。"""
-  spec = np.abs(librosa.stft(y, n_fft=N_FFT, hop_length=HOP_LENGTH))
+def _bandEnergies(y: np.ndarray, sr: int, nFrames: int) -> dict:
+  """STFT パワースペクトログラムを帯域ごとに集計し、平滑化・正規化する。"""
+  S = np.abs(librosa.stft(y, n_fft=N_FFT, hop_length=HOP_LENGTH)) ** 2
   freqs = librosa.fft_frequencies(sr=sr, n_fft=N_FFT)
-  kernel = np.hanning(SMOOTH_TAPS)
-  kernel /= kernel.sum()
+  window = np.hanning(SMOOTH_TAPS)
+  window /= window.sum()
 
-  bands = {}
-  for name, (low, high) in BANDS.items():
-    mask = (freqs >= low) & (freqs < high)
-    energy = spec[mask].mean(axis=0) if mask.any() else np.zeros(spec.shape[1])
-    energy = np.convolve(energy, kernel, mode="same")
-    bands[name] = _normalize(energy).astype(np.float32)
-  return bands
+  out = {}
+  for name, (lo, hi) in BANDS.items():
+    mask = (freqs >= lo) & (freqs < hi)
+    if not mask.any():
+      out[name] = np.zeros(nFrames, dtype=np.float32)
+      continue
+    raw = S[mask].mean(axis=0)[:nFrames]
+    if raw.size < nFrames:
+      raw = np.pad(raw, (0, nFrames - raw.size))
+    smoothed = np.convolve(np.sqrt(np.maximum(raw, 0.0)), window, mode="same")
+    out[name] = _normalize(smoothed).astype(np.float32)
+  return out
 
 
 def analyze(path: str, bpm: float = 0.0, subdiv: int = 1) -> Analysis:
-  """音源を解析してビート時刻・オンセット強度・帯域エネルギーをまとめて返す。"""
+  """音源ファイルを解析して Analysis を返す。"""
   y, sr = _loadAudio(path)
+  duration = float(y.size) / float(sr)
   onsetEnv = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP_LENGTH)
+  onsetNorm = _normalize(onsetEnv).astype(np.float32)
+  nFrames = onsetNorm.size
+  times = librosa.frames_to_time(np.arange(nFrames), sr=sr, hop_length=HOP_LENGTH)
   tempo, beats = _trackBeats(onsetEnv, sr, bpm)
-  beats = _subdivide(beats, subdiv)
-  bands = _bandEnergies(y, sr)
-  if beats.size == 0:
-    print("[warn] ビートを検出できませんでした。押し出しは発生しません", file=sys.stderr)
-
-  n = min(len(onsetEnv), *(len(v) for v in bands.values()))
-  times = librosa.frames_to_time(np.arange(n), sr=sr, hop_length=HOP_LENGTH)
+  if subdiv > 1:
+    beats = _subdivide(beats, subdiv)
+  bands = _bandEnergies(y, sr, nFrames)
   return Analysis(
     sampleRate=sr,
-    duration=float(len(y)) / sr,
+    duration=duration,
     tempo=tempo,
     times=times.astype(np.float64),
-    beats=beats,
-    onset=_normalize(onsetEnv[:n]).astype(np.float32),
-    bands={k: v[:n] for k, v in bands.items()},
+    beats=beats.astype(np.float64),
+    onset=onsetNorm,
+    bands=bands,
   )

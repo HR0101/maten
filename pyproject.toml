@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maten"
+version = "0.2.0"
+description = "Audio-reactive architectural line and facade extrusion visualizer"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26,<3.0",
+  "opencv-contrib-python>=4.9,<6.0",
+  "librosa>=0.10,<2.0",
+  "moderngl>=5.10,<6.0",
+  "soundfile>=0.12,<1.0",
+  "tqdm>=4.66,<5.0",
+  "scipy>=1.11,<2.0",
+]
+
+[project.scripts]
+maten = "maten.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["maten*"]
+
+[tool.setuptools.package-data]
+maten = ["shaders/*.vert", "shaders/*.frag"]

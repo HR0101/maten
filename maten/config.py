@@ -1,12 +1,17 @@
-"""Maten の全パラメータを 1 つの dataclass にまとめ、JSON プリセットとして読み書きする。"""
+"""Maten の全パラメータを 1 つの dataclass にまとめ、スタイル・JSON プリセットとして読み書きする。"""
 
 from __future__ import annotations
 
 import json
+import math
 import sys
 from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any
 
 from .errors import ConfigError
+
+MAX_PRESET_BYTES = 1024 * 1024  # 1 MiB
 
 # 列挙型パラメータの許容値
 ENUM_CHOICES = {
@@ -24,40 +29,40 @@ ENUM_CHOICES = {
 
 # 数値パラメータの許容範囲 (下限, 上限)。None はその側に制限なし
 RANGE_RULES = {
-  "fps": (0.0, None),
-  "width": (0, None),
+  "fps": (0.0, 240.0),
+  "width": (0, 7680),
   "start": (0.0, None),
   "videoStart": (0.0, None),
   "videoEnd": (0.0, None),
   "duration": (0.0, None),
   "cutThreshold": (0.0, 1.0),
   "crf": (0, 51),
-  "bpm": (0.0, None),
-  "subdiv": (1, None),
+  "bpm": (0.0, 400.0),
+  "subdiv": (1, 16),
   "procScale": (0.15, 1.0),
-  "detectEvery": (1, None),
+  "detectEvery": (1, 60),
   "minLenRel": (0.0, 1.0),
-  "maxTracks": (1, None),
+  "maxTracks": (1, 50000),
   "matchDist": (0.0, None),
-  "matchAngle": (0.0, None),
+  "matchAngle": (0.0, math.pi),
   "trackDecay": (0.0, 1.0),
   "trackGain": (0.0, 1.0),
   "minScore": (0.0, 1.0),
-  "dropAfter": (1, None),
-  "angleReject": (0.0, None),
+  "dropAfter": (1, 1000),
+  "angleReject": (0.0, math.pi),
   "minContrast": (0.0, 1.0),
   "minEdgeStrength": (0.0, None),
-  "cannyLow": (0.0, None),
-  "cannyHigh": (0.0, None),
+  "cannyLow": (0.0, 1000.0),
+  "cannyHigh": (0.0, 1000.0),
   "minEndOpen": (0.0, 1.0),
   "minSourceDetail": (0.0, None),
-  "attack": (0.0, None),
-  "decay": (0.0, None),
-  "curve": (0.0, None),
-  "stagger": (0.0, None),
+  "attack": (0.0, 10.0),
+  "decay": (0.0, 10.0),
+  "curve": (0.0, 10.0),
+  "stagger": (0.0, 5.0),
   "energyFloor": (0.0, 1.0),
-  "maxExtRel": (0.0, None),
-  "extAspect": (0.0, None),
+  "maxExtRel": (0.0, 5.0),
+  "extAspect": (0.0, 20.0),
   "extJitter": (0.0, 1.0),
   "minEdgeRel": (0.0, 1.0),
   "minFaceRel": (0.0, 1.0),
@@ -76,6 +81,8 @@ RANGE_RULES = {
   "lineWidth": (0.0, None),
   "lineAlpha": (0.0, 1.0),
   "baseAlpha": (0.0, 1.0),
+  "hue": (0.0, 1.0),
+  "hueSpread": (0.0, 1.0),
   "saturation": (0.0, 1.0),
   "smear": (0.0, 1.0),
   "smearBoost": (0.0, None),
@@ -84,7 +91,7 @@ RANGE_RULES = {
   "lineGain": (0.0, None),
   "glowGain": (0.0, None),
   "glowSpread": (0.0, None),
-  "glowDiv": (1, None),
+  "glowDiv": (1, 32),
   "vignette": (0.0, 1.0),
   "contrast": (0.0, None),
   "gradeSaturation": (0.0, None),
@@ -102,7 +109,90 @@ RANGE_RULES = {
   "flashAmount": (0.0, 2.0),
   "accentExt": (0.0, None),
   "zoomAmt": (0.0, None),
-  "maxInstances": (1, None),
+  "maxInstances": (1, 1000000),
+}
+
+STYLE_DESCRIPTIONS: dict[str, str] = {
+  "default": "標準設定（バランスの取れた建築ライン＋面の押し出し）",
+  "careful": "高精細・毎フレーム精密追跡（原寸検出・毎フレーム更新・高画質書き出し）",
+  "neon": "鮮やかシアン・マゼンタ系（グロー・色収差・ライン発光強め）",
+  "minimal": "控えめ・細め・洗練（細いライン・低グロー・微小モーション）",
+  "kinetic": "激しい8分ビート（大きい押し出し・強い閃光・ズーム）",
+  "monochrome": "低彩度・建築白ライン系（モノトーン・高コントラスト）",
+}
+
+BUILTIN_STYLES: dict[str, dict[str, Any]] = {
+  "default": {},
+  "careful": {
+    "procScale": 1.0,
+    "detectEvery": 1,
+    "maxTracks": 1200,
+    "trackDecay": 0.92,
+    "trackGain": 0.30,
+    "stretchBlend": True,
+    "avoidOverlap": True,
+    "stretchDepth": 24.0,
+    "outlineWidth": 1.8,
+    "outlineGain": 1.85,
+    "faceFeather": 1.0,
+    "crf": 14,
+    "x264Preset": "slow",
+  },
+  "neon": {
+    "hue": 0.53,
+    "hueSpread": 0.35,
+    "saturation": 0.95,
+    "colorMode": "palette",
+    "lineWidth": 2.6,
+    "lineAlpha": 0.65,
+    "baseAlpha": 0.25,
+    "glowGain": 1.25,
+    "glowSpread": 3.0,
+    "aberration": 1.4,
+    "contrast": 1.18,
+    "gradeSaturation": 1.28,
+  },
+  "minimal": {
+    "lineWidth": 1.2,
+    "lineAlpha": 0.35,
+    "glowGain": 0.2,
+    "glowSpread": 1.2,
+    "maxExtRel": 0.20,
+    "extJitter": 0.08,
+    "flashAmount": 0.15,
+    "zoomAmt": 0.004,
+    "grain": 0.015,
+    "aberration": 0.2,
+    "smear": 0.4,
+    "vignette": 0.20,
+    "saturation": 0.45,
+  },
+  "kinetic": {
+    "subdiv": 2,
+    "envShape": "spike",
+    "attack": 0.010,
+    "decay": 0.18,
+    "maxExtRel": 0.55,
+    "accentExt": 2.2,
+    "flashAmount": 0.80,
+    "cutPunch": 0.045,
+    "zoomAmt": 0.025,
+    "exposurePump": 0.22,
+    "smearBoost": 1.8,
+  },
+  "monochrome": {
+    "colorMode": "palette",
+    "saturation": 0.0,
+    "gradeSaturation": 0.12,
+    "coolShadows": 0.08,
+    "warmHighlights": 0.0,
+    "contrast": 1.22,
+    "lineWidth": 1.6,
+    "lineAlpha": 0.45,
+    "glowGain": 0.35,
+    "outlineWidth": 1.2,
+    "grain": 0.040,
+  },
 }
 
 
@@ -114,13 +204,13 @@ class Config:
   out: str = "out.mp4"
   fps: float = 0.0            # 0 なら入力動画の fps を使う
   width: int = 0              # 0 なら原寸
-  start: float = 0.0          # 書き出しを始める位置（音源の秒）。途中の場面だけ試し書きするとき用
+  start: float = 0.0          # 書き出しを始める位置（音源の秒）
   duration: float = 0.0       # 書き出す長さ (秒)。0 なら start から音源の終わりまで
   videoStart: float = 0.0     # 素材動画のうち使い始める位置 (秒)
   videoEnd: float = 0.0       # 素材動画のうち使い終わる位置 (秒)。0 なら動画の終わりまで
-  fitMode: str = "edit"       # edit=曲の小節に合わせてショットを並べ替える / stretch=尺を伸縮 / loop / none
+  fitMode: str = "edit"       # edit | stretch | loop | none
   stretchBlend: bool = True   # stretch 時に隣接フレームをクロスフェードして滑らかにする
-  cutThreshold: float = 0.03  # シーンチェンジ判定の閾値（縮小画像の平均輝度差 0..1）。0 で無効
+  cutThreshold: float = 0.03  # シーンチェンジ判定の閾値（0 で無効）
   autoLetterbox: bool = True  # 上下左右の黒帯を自動検出し、その境界を線として拾わない
   crf: int = 16
   x264Preset: str = "slow"
@@ -131,68 +221,68 @@ class Config:
   beatOffset: float = 0.0     # 手動の同期補正 (秒)。正で映像側が遅れる
 
   # --- 線分検出 ---
-  procScale: float = 0.65     # 検出はこの倍率に縮小して行う（大きいほど正確、遅い）
-  detectEvery: int = 1        # N フレームに 1 回だけ検出し、間はフローで運ぶ（1 が最も正確）
-  minLenRel: float = 0.030    # 検出する線分の最小長（検出画像の高さ比）
+  procScale: float = 0.65
+  detectEvery: int = 1
+  minLenRel: float = 0.030
   maxTracks: int = 600
-  matchDist: float = 14.0     # px（検出スケール基準）
-  matchAngle: float = 0.22    # rad
+  matchDist: float = 14.0
+  matchAngle: float = 0.22
   trackDecay: float = 0.90
   trackGain: float = 0.35
   minScore: float = 0.35
   dropAfter: int = 6
-  angleReject: float = 0.0    # 0 より大きいと水平からこの角度 (rad) 以内の線を捨てる
-  minEdgeStrength: float = 18.0  # 辺に沿った勾配の強さの下限。何も無い水面や空の誤検出を捨てる
-  cannyLow: float = 80.0      # 線分検出（Canny）の下側しきい値。上げると弱い辺を拾わない
-  cannyHigh: float = 200.0    # 線分検出（Canny）の上側しきい値
-  minContrast: float = 0.10   # 辺の両側の明るさの差がこれ未満なら、外壁の模様とみなして捨てる
-  minEndOpen: float = 0.20    # 辺の端の先が建物の外へ抜けている度合いの下限。模様の途中から伸びるのを防ぐ
-  minSourceDetail: float = 10.0  # 引き伸ばす元の模様の濃さ（輝度のばらつき）の下限。水面や空だけの押し出しを防ぐ
+  angleReject: float = 0.0
+  minEdgeStrength: float = 18.0
+  cannyLow: float = 80.0
+  cannyHigh: float = 200.0
+  minContrast: float = 0.10
+  minEndOpen: float = 0.20
+  minSourceDetail: float = 10.0
 
   # --- アニメーション ---
-  envShape: str = "spike"     # spike | hold | saw
+  envShape: str = "spike"
   attack: float = 0.015
   decay: float = 0.26
   curve: float = 1.6
-  stagger: float = 0.10       # 線ごとの発火ずらしの最大量 (秒)
+  stagger: float = 0.10
   energyFloor: float = 0.45
-  energyBand: str = "low"     # low | mid | high | onset
+  energyBand: str = "low"
 
-  extendMode: str = "both"    # forward | both | up | out
-  extAspect: float = 1.0      # 伸ばす長さを面の幅の何倍にするか（1.0 で正方形に近い比率）
-  maxExtRel: float = 0.35     # 伸長の上限（画面高比）
-  extJitter: float = 0.25     # 線ごとに伸長をばらつかせる量 0..1
-  minEdgeRel: float = 0.04    # 伸ばす辺の長さの下限（画面高比）。短い辺は伸ばさない
-  minFaceRel: float = 0.0     # 伸ばす面の幅の下限（画面高比）。0 なら幅では捨てない
+  extendMode: str = "both"
+  extAspect: float = 1.0
+  maxExtRel: float = 0.35
+  extJitter: float = 0.25
+  minEdgeRel: float = 0.04
+  minFaceRel: float = 0.0
 
   # --- ビルの面の押し出し ---
-  topRatio: float = 1.0       # 長い辺から順にこの割合だけを使う（1.0 で捉えた辺すべて）
-  stretchDepth: float = 0.0   # 伸びた部分に貼る外壁の奥行き (px)。0 なら辺の断面だけを線状に引き伸ばす
-  smearInset: float = 6.0     # 断面をサンプリングする、端点から内側へのオフセット (px)
-  tipFade: float = 0.15       # 伸びた部分の先端側のうち、フェードアウトさせる割合 0..1
-  faceFeather: float = 0.8    # 帯の縁をぼかす幅 (px)。小さいほど輪郭がくっきりする
-  outlineWidth: float = 1.5   # 帯の縁を明るくして輪郭を立てる幅 (px)。0 で無効
-  outlineGain: float = 1.7    # 縁を明るくする倍率
-  avoidOverlap: bool = True   # 伸びた面どうしが重ならないように、重なる側を描かない
-  maxOverlap: float = 0.1     # 許容する重なりの割合（自分の面積比）
-  faceMinWidth: float = 28.0  # 面の最小幅 (px)。細い面もこの幅まで広げて、伸びた形が細長くならないようにする
-  bandLengthRatio: float = 1.0  # 帯の幅を辺の長さのこの割合までは広げる（長い辺ほど大きな正方形になる）
-  faceMaxRel: float = 0.8     # 面の最大幅（辺の長さ比）
-  faceMaxHeightRel: float = 0.26  # 面の最大幅（画面高比）
+  topRatio: float = 1.0
+  stretchDepth: float = 0.0
+  smearInset: float = 6.0
+  tipFade: float = 0.15
+  faceFeather: float = 0.8
+  outlineWidth: float = 1.5
+  outlineGain: float = 1.7
+  avoidOverlap: bool = True
+  maxOverlap: float = 0.1
+  faceMinWidth: float = 28.0
+  bandLengthRatio: float = 1.0
+  faceMaxRel: float = 0.8
+  faceMaxHeightRel: float = 0.26
 
   # --- 見た目 ---
   lineWidth: float = 2.2
-  lineAlpha: float = 0.0      # 伸びた面に沿って光の線を重ねる強さ。0 で線を描かない
-  baseAlpha: float = 0.0      # 元の辺を光らせる強さ。0 で線を描かない
+  lineAlpha: float = 0.0
+  baseAlpha: float = 0.0
   hue: float = 0.52
   hueSpread: float = 0.16
   saturation: float = 0.65
-  colorMode: str = "palette"  # palette | frame
+  colorMode: str = "palette"
 
-  smear: float = 1.0          # 1.0 で面の色を元映像の模様そのものにする（0 で palette / frame の単色）
-  smearBoost: float = 1.45    # 伸びた面の明るさの倍率
-  blendMode: str = "lighten"  # lighten=元映像より明るい所だけ残す / cover=背景を隠して置き換える
-  cover: float = 1.0          # cover のときに背景を隠す度合い
+  smear: float = 1.0
+  smearBoost: float = 1.45
+  blendMode: str = "lighten"
+  cover: float = 1.0
 
   baseGain: float = 0.95
   lineGain: float = 1.0
@@ -202,31 +292,43 @@ class Config:
   vignette: float = 0.35
 
   # --- 仕上げ（グレーディング）---
-  contrast: float = 1.10      # コントラスト。1.0 で無調整
-  gradeSaturation: float = 1.12   # 彩度。1.0 で無調整
-  coolShadows: float = 0.05   # 暗部を青緑へ寄せる量
-  warmHighlights: float = 0.04  # 明部を暖色へ寄せる量
-  grain: float = 0.030        # フィルムグレインの量
-  aberration: float = 0.8     # 画面端の色収差 (px)。拍で強まる
-  exposurePump: float = 0.10  # 拍に合わせた明るさの持ち上げ
-  dynamicRange: float = 0.40  # 盛り上がりで演出をどれだけ強弱させるか 0..1
-  sharpen: float = 0.25       # 元映像の輪郭を締める量
-  fadeIn: float = 1.5         # 冒頭の黒からの立ち上がり (秒)
-  fadeOut: float = 3.0        # 末尾の黒への落とし込み (秒)
-  kenBurns: float = 0.05      # 1 カットの間にゆっくり寄る量
-  cutPunch: float = 0.020     # カットの頭で軽く寄ってから落ち着く量
-  flashAmount: float = 0.45   # サビ頭などの段差で入れる閃光の強さ
-  accentExt: float = 1.6      # 段差の直後に伸びを何倍まで強めるか
-  zoomAmt: float = 0.012      # ビートでの寄りパルス
+  contrast: float = 1.10
+  gradeSaturation: float = 1.12
+  coolShadows: float = 0.05
+  warmHighlights: float = 0.04
+  grain: float = 0.030
+  aberration: float = 0.8
+  exposurePump: float = 0.10
+  dynamicRange: float = 0.40
+  sharpen: float = 0.25
+  fadeIn: float = 1.5
+  fadeOut: float = 3.0
+  kenBurns: float = 0.05
+  cutPunch: float = 0.020
+  flashAmount: float = 0.45
+  accentExt: float = 1.6
+  zoomAmt: float = 0.012
 
   maxInstances: int = 40000
+
+  def toDict(self) -> dict[str, Any]:
+    return asdict(self)
 
   @staticmethod
   def load(path: str) -> "Config":
     """JSON プリセットを読み込んで Config を作る。"""
     cfg = Config()
     cfg.update(_readJson(path), source=path)
+    cfg.validate()
     return cfg
+
+  def applyStyle(self, name: str) -> "Config":
+    """組み込みスタイルを適用する。未知のスタイル名なら ConfigError。"""
+    if name not in BUILTIN_STYLES:
+      available = ", ".join(BUILTIN_STYLES.keys())
+      raise ConfigError(f"未知のスタイル名 '{name}' です（利用可能: {available}）")
+    self.update(BUILTIN_STYLES[name], source=f"style:{name}")
+    return self
 
   def update(self, values: dict, source: str = "") -> None:
     """辞書の値で設定を上書きする。未知のキーは警告して無視する。"""
@@ -239,15 +341,18 @@ class Config:
       setattr(self, key, _coerce(key, value, defaults[key]))
 
   def validate(self) -> None:
-    """列挙値と数値範囲を検査し、問題があればまとめて ConfigError を送出する。"""
-    problems = _enumProblems(self) + _rangeProblems(self) + _orderProblems(self)
+    """有限性・型・列挙値・数値範囲を検査し、問題があればまとめて ConfigError を送出する。"""
+    problems = _finiteProblems(self) + _enumProblems(self) + _rangeProblems(self) + _orderProblems(self)
     if problems:
       raise ConfigError("設定値が不正です:\n  - " + "\n  - ".join(problems))
 
   def save(self, path: str) -> None:
     """現在の設定を JSON プリセットとして保存する。"""
+    self.validate()
     try:
-      with open(path, "w", encoding="utf-8") as f:
+      p = Path(path)
+      p.parent.mkdir(parents=True, exist_ok=True)
+      with open(p, "w", encoding="utf-8") as f:
         json.dump(asdict(self), f, ensure_ascii=False, indent=2)
         f.write("\n")
     except OSError as e:
@@ -255,15 +360,25 @@ class Config:
 
 
 def _warn(message: str) -> None:
-  """警告を標準エラーへ出す。"""
   print(f"[warn] {message}", file=sys.stderr)
 
 
+def _rejectJsonConstant(constant: str) -> Any:
+  raise ConfigError(f"JSON 内の不正な定数は許可されていません: {constant}")
+
+
 def _readJson(path: str) -> dict:
-  """プリセットファイルを読み、最上位が JSON オブジェクトであることを確かめる。"""
+  p = Path(path)
   try:
-    with open(path, "r", encoding="utf-8") as f:
-      data = json.load(f)
+    if not p.is_file():
+      raise ConfigError(f"プリセットが見つかりません: {path}")
+    size = p.stat().st_size
+    if size > MAX_PRESET_BYTES:
+      raise ConfigError(f"プリセットのサイズが上限 ({MAX_PRESET_BYTES} bytes) を超えています: {path}")
+    with open(p, "r", encoding="utf-8") as f:
+      data = json.load(f, parse_constant=_rejectJsonConstant)
+  except ConfigError:
+    raise
   except FileNotFoundError as e:
     raise ConfigError(f"プリセットが見つかりません: {path}") from e
   except json.JSONDecodeError as e:
@@ -276,19 +391,20 @@ def _readJson(path: str) -> dict:
 
 
 def _coerce(key: str, value, default):
-  """JSON 由来の値をフィールドの型へ揃える。変換できなければ ConfigError。"""
-  # bool は int の派生クラスなので、int より先に判定する
   if isinstance(default, bool):
     if isinstance(value, bool):
       return value
   elif isinstance(default, int):
     if isinstance(value, int) and not isinstance(value, bool):
       return value
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
       return int(value)
   elif isinstance(default, float):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-      return float(value)
+      val = float(value)
+      if not math.isfinite(val):
+        raise ConfigError(f"{key} に NaN/Inf は指定できません")
+      return val
   elif isinstance(default, str):
     if isinstance(value, str):
       return value
@@ -296,8 +412,17 @@ def _coerce(key: str, value, default):
   raise ConfigError(f"{key} の型が不正です: {value!r}（期待する型: {expected}）")
 
 
+def _finiteProblems(cfg: Config) -> list[str]:
+  problems = []
+  for f in fields(cfg):
+    if isinstance(f.default, float):
+      val = getattr(cfg, f.name)
+      if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        problems.append(f"{f.name}={val!r} は有限の数値にしてください")
+  return problems
+
+
 def _enumProblems(cfg: Config) -> list[str]:
-  """列挙型パラメータのうち許容値に無いものを列挙する。"""
   problems = []
   for name, choices in ENUM_CHOICES.items():
     value = getattr(cfg, name)
@@ -307,7 +432,6 @@ def _enumProblems(cfg: Config) -> list[str]:
 
 
 def _rangeProblems(cfg: Config) -> list[str]:
-  """数値パラメータのうち許容範囲の外にあるものを列挙する。"""
   problems = []
   for name, (low, high) in RANGE_RULES.items():
     value = getattr(cfg, name)
@@ -319,8 +443,19 @@ def _rangeProblems(cfg: Config) -> list[str]:
 
 
 def _orderProblems(cfg: Config) -> list[str]:
-  """前後関係のあるパラメータの矛盾を列挙する。"""
   problems = []
   if cfg.videoEnd > 0 and cfg.videoEnd <= cfg.videoStart:
     problems.append(f"videoEnd={cfg.videoEnd} は videoStart={cfg.videoStart} より後にしてください")
+  if cfg.cannyLow > cfg.cannyHigh:
+    problems.append(f"cannyLow={cfg.cannyLow} は cannyHigh={cfg.cannyHigh} 以下にしてください")
   return problems
+
+
+def validateBuiltinStyles() -> None:
+  for name in BUILTIN_STYLES:
+    cfg = Config()
+    cfg.applyStyle(name)
+    cfg.validate()
+
+
+validateBuiltinStyles()

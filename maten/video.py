@@ -1,41 +1,31 @@
-"""入力動画を出力の尺・フレームレートに合わせて 1 フレームずつ供給する。
-
-使う範囲（クリップ）は videoStart〜videoEnd で指定でき、以下の fitMode はクリップに対して働く。
-
-fitMode:
-  edit    … 曲の小節に合わせた編集表（edit.py）に従って、ショットを並べ替えて流す
-  stretch … クリップ全体を音源の長さへ時間伸縮する（間のフレームは隣接フレームのクロスフェードで補う）
-  loop    … 元の速度で再生し、クリップの終わりまで来たら先頭へ戻る
-  none    … 元の速度で再生し、クリップの終わりで打ち切る
-
-あわせてシーンチェンジ（カット）を検出し、線分追跡をリセットすべきフレームを知らせる。
-"""
+"""入力動画のメタデータ取得、黒帯検出、カット検出、出力尺合わせ読み込みを行う。"""
 
 from __future__ import annotations
 
-import math
-import os
-import sys
+from collections import deque
 from dataclasses import dataclass
+import math
+import sys
+from typing import Any
 
 import cv2
 import numpy as np
 
+from .config import Config
 from .errors import VideoError
 
-DEFAULT_FPS = 30.0            # fps を取得できない動画で使う値
-THUMB_SIZE = (64, 36)         # カット判定用の縮小画像 (幅, 高さ)
-BLEND_EPS = 1e-3              # これ未満の端数はブレンドせず手前のフレームをそのまま使う
-NEAREST_SWITCH = 0.5          # 最近傍選択で次のフレームへ切り替える端数
-LETTERBOX_SAMPLES = 12        # 黒帯検出で見るフレーム数
-LETTERBOX_LUMA = 24           # これ未満の輝度しか現れない行・列を黒帯とみなす (0..255)
-LETTERBOX_MIN_ACTIVE = 0.5    # 有効領域がこの割合より狭ければ検出失敗とみなす
-MIN_SHOT_SEC = 1.2            # これより短いショットは素材として使わない
-SEEK_AHEAD = 24               # これ以上先のフレームが要るときは順に読まずシークする
-CUT_SNAP_SEC = 0.5            # クリップの端からこの秒数以内にカットがあれば、端をカットに合わせる
+MAX_WIDTH = 7680
+MAX_HEIGHT = 4320
+MAX_PIXELS = MAX_WIDTH * MAX_HEIGHT
+MAX_FPS = 240.0
+MIN_FPS = 0.1
+MAX_FRAMES = 500_000
+DEFAULT_FPS = 30.0
+ACTIVE_AREA_SAMPLES = 16
+ACTIVE_AREA_THRESHOLD = 8.0
 
 
-@dataclass
+@dataclass(frozen=True)
 class VideoInfo:
   path: str
   width: int
@@ -45,374 +35,448 @@ class VideoInfo:
 
   @property
   def duration(self) -> float:
-    return self.frameCount / self.fps
+    if self.fps <= 0.0:
+      return 0.0
+    return float(self.frameCount) / self.fps
 
 
-@dataclass
+@dataclass(frozen=True)
 class ClipRange:
-  start: int   # 使う最初のソースフレーム番号
-  end: int     # 使う範囲の終わり（このフレームは含まない）
+  start: int
+  end: int
 
   @property
   def count(self) -> int:
-    return self.end - self.start
-
-
-def _warn(message: str) -> None:
-  """警告を標準エラーへ出す。"""
-  print(f"[warn] {message}", file=sys.stderr)
-
-
-def _openCapture(path: str) -> cv2.VideoCapture:
-  """動画を開く。開けなければ VideoError。"""
-  if not os.path.isfile(path):
-    raise VideoError(f"動画が見つかりません: {path}")
-  cap = cv2.VideoCapture(path)
-  if not cap.isOpened():
-    raise VideoError(f"動画を開けません（未対応のコーデックの可能性があります）: {path}")
-  return cap
+    return max(0, self.end - self.start)
 
 
 def probeVideo(path: str) -> VideoInfo:
-  """解像度・fps・フレーム数を調べる。"""
-  cap = _openCapture(path)
+  """動画ファイルを検査して解像度・FPS・フレーム数を返す。異常値や Media Bomb は VideoError。"""
+  cap = cv2.VideoCapture(str(path))
+  if not cap.isOpened():
+    raise VideoError(f"動画を開けません: {path}")
   try:
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS))
+    rawFps = float(cap.get(cv2.CAP_PROP_FPS))
     frameCount = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
   finally:
     cap.release()
+
   if width <= 0 or height <= 0:
-    raise VideoError(f"動画の解像度を取得できません: {path}")
-  if frameCount <= 0:
-    raise VideoError(f"動画のフレーム数を取得できません: {path}")
-  if not math.isfinite(fps) or fps <= 0.0:
-    _warn(f"動画の fps を取得できないため {DEFAULT_FPS} とみなします: {path}")
+    raise VideoError(f"動画の解像度が不正です: {width}x{height} ({path})")
+  if width > MAX_WIDTH or height > MAX_HEIGHT or (width * height) > MAX_PIXELS:
+    raise VideoError(
+      f"動画の解像度 {width}x{height} が上限 ({MAX_WIDTH}x{MAX_HEIGHT}) を超えています: {path}"
+    )
+
+  if not math.isfinite(rawFps) or rawFps < MIN_FPS or rawFps > MAX_FPS:
+    print(
+      f"[warn] 異常な FPS ({rawFps}) を検出したため {DEFAULT_FPS} fps にフォールバックします: {path}",
+      file=sys.stderr,
+    )
     fps = DEFAULT_FPS
-  return VideoInfo(path=path, width=width, height=height, fps=fps, frameCount=frameCount)
+  else:
+    fps = rawFps
+
+  if frameCount <= 0:
+    raise VideoError(f"フレーム数が不正です ({frameCount}): {path}")
+  if frameCount > MAX_FRAMES:
+    raise VideoError(
+      f"フレーム数 {frameCount} が上限 ({MAX_FRAMES}) を超えています: {path}"
+    )
+
+  return VideoInfo(
+    path=str(path),
+    width=width,
+    height=height,
+    fps=fps,
+    frameCount=frameCount,
+  )
 
 
-def _floorEven(value: float) -> int:
-  """偶数に切り下げる（最小 2）。"""
-  return max(2, int(value // 2) * 2)
+def targetSize(info: VideoInfo, width: int = 0) -> tuple[int, int]:
+  """出力解像度 (偶数の幅, 偶数の高さ) を計算する。"""
+  srcW = max(2, int(info.width))
+  srcH = max(2, int(info.height))
+  if width <= 0 or width == srcW:
+    return (max(2, srcW & ~1), max(2, srcH & ~1))
+  scale = float(width) / float(srcW)
+  outW = max(2, int(round(width)) & ~1)
+  outH = max(2, int(round(srcH * scale)) & ~1)
+  return (outW, outH)
 
 
-def targetSize(info: VideoInfo, width: int) -> tuple[int, int]:
-  """出力解像度を決める。libx264 (yuv420p) の制約で幅・高さとも偶数にそろえる。"""
-  if width and width != info.width:
-    return _floorEven(width), _floorEven(info.height * width / info.width)
-  return _floorEven(info.width), _floorEven(info.height)
+def resolveClip(
+  info: VideoInfo,
+  videoStart: float = 0.0,
+  videoEnd: float = 0.0,
+  cutThreshold: float = 0.03,
+) -> ClipRange:
+  """videoStart / videoEnd (秒) から有効フレーム範囲 ClipRange(start, end) を決める。"""
+  del cutThreshold
+  if info.frameCount <= 0:
+    raise VideoError("動画にフレームが含まれていません")
+
+  fps = info.fps if (math.isfinite(info.fps) and info.fps > 0.0) else DEFAULT_FPS
+  startSec = max(0.0, float(videoStart))
+  if not math.isfinite(startSec):
+    raise VideoError(f"videoStart が不正です: {videoStart}")
+
+  startFrame = max(0, min(info.frameCount - 1, int(math.floor(startSec * fps))))
+
+  if videoEnd <= 0.0:
+    endFrame = info.frameCount
+  else:
+    endSec = float(videoEnd)
+    if not math.isfinite(endSec) or endSec <= startSec:
+      raise VideoError(f"videoEnd ({videoEnd}) は videoStart ({startSec}) より後にしてください")
+    endFrame = max(startFrame + 1, min(info.frameCount, int(math.ceil(endSec * fps))))
+
+  return ClipRange(start=startFrame, end=endFrame)
 
 
-def _activeSpan(profile: np.ndarray) -> tuple[int, int]:
-  """行（列）ごとの最大輝度から、両端の黒帯を除いた範囲 [start, end) を返す。"""
-  lit = np.flatnonzero(profile >= LETTERBOX_LUMA)
-  if lit.size == 0:
-    return 0, profile.size
-  return int(lit[0]), int(lit[-1]) + 1
+def detectActiveArea(
+  info: VideoInfo,
+  size: tuple[int, int],
+  clip: ClipRange,
+) -> tuple[int, int, int, int] | None:
+  """上下左右の黒帯を除いた有効領域 (x0, y0, x1, y1) を出力解像度基準で返す。全黒なら None。"""
+  if clip.count <= 0:
+    return None
 
+  cap = cv2.VideoCapture(str(info.path))
+  if not cap.isOpened():
+    return None
 
-def _thumbnail(frame: np.ndarray) -> np.ndarray:
-  """カット判定用の縮小グレー画像 (0..1)。"""
-  gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-  return cv2.resize(gray, THUMB_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+  outW, outH = max(2, int(size[0])), max(2, int(size[1]))
+  rowMax: np.ndarray | None = None
+  colMax: np.ndarray | None = None
+  expectedShape: tuple[int, int] | None = None
 
-
-def _cutsBetween(info: VideoInfo, first: int, last: int, threshold: float) -> list[int]:
-  """ソースフレーム first..last の範囲にあるカット（直前のフレームと絵が切り替わるフレーム番号）を返す。"""
-  cap = _openCapture(info.path)
-  cuts = []
   try:
-    cap.set(cv2.CAP_PROP_POS_FRAMES, first - 1)
-    prev = None
-    for index in range(first - 1, last + 1):
+    steps = max(1, min(ACTIVE_AREA_SAMPLES, clip.count))
+    if steps == 1:
+      indices = [clip.start]
+    else:
+      indices = sorted({
+        clip.start + int(round(i * (clip.count - 1) / (steps - 1)))
+        for i in range(steps)
+      })
+
+    for idx in indices:
+      cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
       ok, frame = cap.read()
-      if not ok:
-        break
-      thumb = _thumbnail(frame)
-      if prev is not None and float(np.abs(thumb - prev).mean()) > threshold:
-        cuts.append(index)
-      prev = thumb
-  finally:
-    cap.release()
-  return cuts
-
-
-def _snapToCut(info: VideoInfo, frame: int, threshold: float) -> int:
-  """frame の前後 CUT_SNAP_SEC 以内にカットがあれば、最も近いカットのフレーム番号を返す。
-
-  クリップの端がカットの数フレーム手前にあると、前のカットが一瞬だけ映り込むのを防ぐため。
-  """
-  radius = int(round(CUT_SNAP_SEC * info.fps))
-  first = max(1, frame - radius)
-  last = min(info.frameCount - 1, frame + radius)
-  if first > last:
-    return frame
-  cuts = _cutsBetween(info, first, last, threshold)
-  if not cuts:
-    return frame
-  return min(cuts, key=lambda c: abs(c - frame))
-
-
-def resolveClip(info: VideoInfo, videoStart: float, videoEnd: float, cutThreshold: float) -> ClipRange:
-  """videoStart / videoEnd（秒、0 は指定なし）から使うフレーム範囲を決める。"""
-  start = int(round(videoStart * info.fps))
-  end = min(info.frameCount, int(round(videoEnd * info.fps))) if videoEnd > 0 else info.frameCount
-  if start >= info.frameCount:
-    raise VideoError(f"videoStart={videoStart}s が動画の長さ ({info.duration:.1f}s) を超えています")
-  if end <= start:
-    raise VideoError(f"videoEnd={videoEnd}s は videoStart={videoStart}s より後にしてください")
-
-  if cutThreshold > 0.0:
-    snappedStart = _snapToCut(info, start, cutThreshold) if start > 0 else start
-    snappedEnd = _snapToCut(info, end, cutThreshold) if end < info.frameCount else end
-    for label, before, after in (("開始", start, snappedStart), ("終了", end, snappedEnd)):
-      if before != after:
-        print(f"[video] {label}位置を近くのカットに合わせました: {before / info.fps:.2f}s -> {after / info.fps:.2f}s")
-    if snappedEnd > snappedStart:
-      start, end = snappedStart, snappedEnd
-  return ClipRange(start, end)
-
-
-def detectActiveArea(info: VideoInfo, size: tuple[int, int],
-                     clip: ClipRange) -> tuple[float, float, float, float] | None:
-  """クリップから数フレームを抜き出して黒帯を検出し、有効領域 (x0, y0, x1, y1) を出力座標で返す。
-
-  黒帯が無い、または検出に失敗したときは None を返す。
-  """
-  cap = _openCapture(info.path)
-  rowMax = np.zeros(info.height, np.uint8)
-  colMax = np.zeros(info.width, np.uint8)
-  try:
-    for k in range(LETTERBOX_SAMPLES):
-      cap.set(cv2.CAP_PROP_POS_FRAMES, clip.start + int((k + 0.5) * clip.count / LETTERBOX_SAMPLES))
-      ok, frame = cap.read()
-      if not ok:
+      if not ok or frame is None:
         continue
-      gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+      h, w = frame.shape[:2]
+      if h <= 0 or w <= 0:
+        continue
+
+      if expectedShape is None:
+        expectedShape = (h, w)
+        rowMax = np.zeros(h, dtype=np.float32)
+        colMax = np.zeros(w, dtype=np.float32)
+      elif (h, w) != expectedShape:
+        continue
+
+      gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
       rowMax = np.maximum(rowMax, gray.max(axis=1))
       colMax = np.maximum(colMax, gray.max(axis=0))
   finally:
     cap.release()
 
-  y0, y1 = _activeSpan(rowMax)
-  x0, x1 = _activeSpan(colMax)
-  if (x0, y0, x1, y1) == (0, 0, info.width, info.height):
+  if rowMax is None or colMax is None or expectedShape is None:
     return None
-  if (x1 - x0) < info.width * LETTERBOX_MIN_ACTIVE or (y1 - y0) < info.height * LETTERBOX_MIN_ACTIVE:
-    _warn("黒帯の検出結果が不自然なため無視します")
+
+  activeRows = np.where(rowMax > ACTIVE_AREA_THRESHOLD)[0]
+  activeCols = np.where(colMax > ACTIVE_AREA_THRESHOLD)[0]
+  if activeRows.size == 0 or activeCols.size == 0:
     return None
-  sx = size[0] / info.width
-  sy = size[1] / info.height
-  return (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+
+  srcH, srcW = expectedShape
+  y0 = int(activeRows[0])
+  y1 = int(activeRows[-1]) + 1
+  x0 = int(activeCols[0])
+  x1 = int(activeCols[-1]) + 1
+  if (x1 - x0) < 2 or (y1 - y0) < 2:
+    return None
+
+  sx = float(outW) / float(srcW)
+  sy = float(outH) / float(srcH)
+  ox0 = max(0, min(outW - 1, int(math.floor(x0 * sx))))
+  oy0 = max(0, min(outH - 1, int(math.floor(y0 * sy))))
+  ox1 = max(ox0 + 1, min(outW, int(math.ceil(x1 * sx))))
+  oy1 = max(oy0 + 1, min(outH, int(math.ceil(y1 * sy))))
+  return (ox0, oy0, ox1, oy1)
 
 
-def scanShots(info: VideoInfo, clip: ClipRange, threshold: float) -> list[tuple[int, int]]:
-  """クリップを頭から見て、カットの切れ目でショットに分ける。
+def _thumbnail(frame: np.ndarray, size: tuple[int, int] = (64, 36)) -> tuple[np.ndarray, float]:
+  small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+  gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+  mean = float(gray.mean())
+  std = float(gray.std())
+  if std < 0.02:
+    return gray, std
+  return (gray - mean) / std, std
 
-  編集表を作るための下ごしらえ。1 度だけ全フレームを読むので数十秒かかるが、
-  ここで素材の切れ目を正確に知っておくと、曲に合わせて並べ替えられる。
-  """
-  cap = _openCapture(info.path)
-  cuts = [clip.start]
-  prev = None
+
+def _frameDiff(a: tuple[np.ndarray, float], b: tuple[np.ndarray, float]) -> float:
+  thumbA, stdA = a
+  thumbB, stdB = b
+  if stdA < 0.02 or stdB < 0.02:
+    rawA = thumbA if stdA < 0.02 else np.clip(thumbA * 0.1 + 0.5, 0.0, 1.0)
+    rawB = thumbB if stdB < 0.02 else np.clip(thumbB * 0.1 + 0.5, 0.0, 1.0)
+    return float(np.mean(np.abs(rawA - rawB)))
+  return float(np.mean(np.abs(thumbA - thumbB))) * 0.15
+
+
+def _cutsBetween(
+  thumbs: list[tuple[int, tuple[np.ndarray, float]]],
+  cutThreshold: float = 0.03,
+  dissolveWindow: int = 10,
+) -> list[int]:
+  if len(thumbs) < 2 or cutThreshold <= 0.0:
+    return []
+
+  cuts: list[int] = []
+  anchorQueue: deque[tuple[int, tuple[np.ndarray, float]]] = deque(maxlen=dissolveWindow)
+  anchorQueue.append(thumbs[0])
+
+  n = len(thumbs)
+  i = 1
+  while i < n:
+    idxCurr, thumbCurr = thumbs[i]
+    _, thumbPrev = thumbs[i - 1]
+    diffPrev = _frameDiff(thumbPrev, thumbCurr)
+
+    isHardCut = False
+    if diffPrev > cutThreshold:
+      if i + 1 < n:
+        _, thumbNext = thumbs[i + 1]
+        diffReturn = _frameDiff(thumbPrev, thumbNext)
+        diffOut = _frameDiff(thumbCurr, thumbNext)
+        if diffOut > cutThreshold and diffReturn <= cutThreshold:
+          anchorQueue.append(thumbs[i + 1])
+          i += 2
+          continue
+      isHardCut = True
+
+    isDissolveCut = False
+    if not isHardCut and len(anchorQueue) >= dissolveWindow:
+      _, anchorThumb = anchorQueue[0]
+      if _frameDiff(anchorThumb, thumbCurr) > (2.5 * cutThreshold):
+        isDissolveCut = True
+
+    if isHardCut or isDissolveCut:
+      cuts.append(idxCurr)
+      anchorQueue.clear()
+
+    anchorQueue.append(thumbs[i])
+    i += 1
+
+  return cuts
+
+
+def scanShots(
+  info: VideoInfo,
+  clip: ClipRange,
+  threshold: float = 0.03,
+  sampleStep: int = 1,
+) -> list[tuple[int, int]]:
+  """クリップ内のショット境界を検出し、[(start, end), ...] を返す。"""
+  if clip.count <= 0:
+    return []
+  if clip.count == 1 or threshold <= 0.0:
+    return [(clip.start, clip.end)]
+
+  step = max(1, int(sampleStep))
+  cap = cv2.VideoCapture(str(info.path))
+  if not cap.isOpened():
+    return [(clip.start, clip.end)]
+
+  thumbs: list[tuple[int, tuple[np.ndarray, float]]] = []
   try:
-    cap.set(cv2.CAP_PROP_POS_FRAMES, clip.start)
-    for index in range(clip.start, clip.end):
+    cap.set(cv2.CAP_PROP_POS_FRAMES, float(clip.start))
+    idx = clip.start
+    while idx < clip.end:
       ok, frame = cap.read()
-      if not ok:
+      if not ok or frame is None:
         break
-      thumb = _thumbnail(frame)
-      if prev is not None and threshold > 0.0:
-        if float(np.abs(thumb - prev).mean()) > threshold:
-          cuts.append(index)
-      prev = thumb
+      if (idx - clip.start) % step == 0:
+        thumbs.append((idx, _thumbnail(frame)))
+      idx += 1
   finally:
     cap.release()
-  cuts.append(clip.end)
 
-  minLength = MIN_SHOT_SEC * info.fps
-  shots = [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b - a >= minLength]
+  if len(thumbs) < 2:
+    return [(clip.start, clip.end)]
+
+  cuts = _cutsBetween(thumbs, cutThreshold=threshold)
+  if not cuts:
+    return [(clip.start, clip.end)]
+
+  shots: list[tuple[int, int]] = []
+  prevStart = clip.start
+  for cutIdx in cuts:
+    if prevStart < cutIdx < clip.end:
+      shots.append((prevStart, cutIdx))
+      prevStart = cutIdx
+  if prevStart < clip.end:
+    shots.append((prevStart, clip.end))
   return shots or [(clip.start, clip.end)]
 
 
-def _sourceStep(info: VideoInfo, clip: ClipRange, outFps: float, fitCount: int, fitMode: str) -> float:
-  """出力 1 フレームあたりに進むソースフレーム数。stretch ではクリップ全体を fitCount フレームへ伸縮する。"""
-  if fitMode == "stretch":
-    return clip.count / max(1, fitCount)
-  return info.fps / outFps
-
-
 class VideoSource:
-  """出力フレーム番号に対応するソース映像を合成して返す。"""
+  """出力フレーム番号に応じて映像フレームを供給する（edit / stretch / loop / none 対応）。"""
 
-  def __init__(self, info: VideoInfo, clip: ClipRange, size: tuple[int, int],
-               outFps: float, fitCount: int, cfg, plan: list | None = None):
+  def __init__(
+    self,
+    info: VideoInfo,
+    clip: ClipRange,
+    size: tuple[int, int],
+    outFps: float,
+    fitCount: int,
+    cfg: Config,
+    plan: list[Any] | None = None,
+  ) -> None:
+    if clip.count <= 0:
+      raise VideoError(f"ClipRange に有効なフレームがありません: {clip}")
+
     self.info = info
     self.clip = clip
-    self.plan = plan or []
-    self._planStarts = np.array([seg.startFrame for seg in self.plan], np.int64) if self.plan else None
-    self._segment = -1
-    self.progress = 0.0   # いま表示しているカットの中での進み具合 0..1
-    self.mirror = False   # いま表示しているカットを左右反転するか
-    self.size = size
-    self.fitMode = cfg.fitMode
-    # コマ送りにならないよう、時間を伸ばすモードでは隣接フレームを混ぜる
-    self.blend = cfg.stretchBlend and cfg.fitMode in ("stretch", "edit")
-    self.cutThreshold = cfg.cutThreshold
-    self.step = _sourceStep(info, clip, outFps, fitCount, cfg.fitMode)
-    self.cap = _openCapture(info.path)
+    self.size = (max(2, int(size[0])), max(2, int(size[1])))
+    self.outFps = float(outFps) if outFps > 0.0 else DEFAULT_FPS
+    self.fitCount = max(1, int(fitCount))
+    self.cfg = cfg
+    self.fitMode = str(getattr(cfg, "fitMode", "edit"))
+    self.stretchBlend = bool(getattr(cfg, "stretchBlend", True))
+    self.cutThreshold = float(getattr(cfg, "cutThreshold", 0.03))
+    self.plan = list(plan) if plan is not None else []
+
+    self._cap = cv2.VideoCapture(str(info.path))
+    if not self._cap.isOpened():
+      raise VideoError(f"動画ソースを開けません: {info.path}")
+
     self._outIndex = 0
-    self._frames = {}         # ソースフレーム番号 -> BGR 画像（直近 2 枚だけ保持）
-    self._lastRead = -1       # 最後に読んだソースフレーム番号
-    self._lastThumb = None
-    self._cuts = set()        # 直前のフレームとの間にカットがあるソースフレーム番号
-    self._lastShown = None    # 前回の出力で主に使ったソースフレーム番号
-    self._exhausted = False
+    self._cursor = -1
+    self._lastIdx = -1
+    self._lastFrame: np.ndarray | None = None
+    self._prevThumb: tuple[np.ndarray, float] | None = None
+    self._segIdx = 0
 
-  # -- ソース位置の計算 --------------------------------------------------
+  def __enter__(self) -> VideoSource:
+    return self
+
+  def __exit__(self, excType: Any, excVal: Any, excTb: Any) -> None:
+    self.release()
+
+  def release(self) -> None:
+    if self._cap is not None:
+      self._cap.release()
+      self._cap = None
+
   def _sourcePosition(self, outIndex: int) -> float | None:
-    """出力フレーム番号に対応するソースフレーム位置（実数）。範囲外なら None。"""
-    if self.fitMode == "edit":
-      return self._planPosition(outIndex)
-    pos = outIndex * self.step
-    count = self.clip.count
-    if self.fitMode == "stretch":
-      return self.clip.start + min(pos, float(count - 1))
+    count = max(1, self.clip.count)
+
+    if self.fitMode == "none":
+      if outIndex < 0 or outIndex >= self.clip.count:
+        return None
+      return float(self.clip.start + outIndex)
+
     if self.fitMode == "loop":
-      return self.clip.start + math.fmod(pos, float(count))
-    return self.clip.start + pos if pos < count else None
+      rel = float(outIndex) % float(count)
+      return float(self.clip.start) + rel
 
-  def _planPosition(self, outIndex: int) -> float | None:
-    """編集表に従って、出力フレームに対応するソースフレーム位置を求める。"""
-    if not self.plan:
+    if self.fitMode == "stretch":
+      fit = max(1, self.fitCount)
+      if fit <= 1 or count <= 1:
+        return float(self.clip.start)
+      ratio = max(0.0, min(1.0, float(outIndex) / float(fit - 1)))
+      return float(self.clip.start) + ratio * float(count - 1)
+
+    if self.fitMode == "edit" and self.plan:
+      while self._segIdx + 1 < len(self.plan) and outIndex >= self.plan[self._segIdx].endFrame:
+        self._segIdx += 1
+      while self._segIdx > 0 and outIndex < self.plan[self._segIdx].startFrame:
+        self._segIdx -= 1
+      seg = self.plan[self._segIdx]
+      local = max(0, outIndex - seg.startFrame)
+      srcSpan = max(1, seg.sourceEnd - seg.sourceStart)
+      pos = seg.sourceStart + (local % srcSpan)
+      return float(max(self.clip.start, min(self.clip.end - 1, pos)))
+
+    rel = max(0, min(count - 1, outIndex))
+    return float(self.clip.start + rel)
+
+  def _readAt(self, index: int) -> np.ndarray | None:
+    if self._cap is None:
       return None
-    index = int(np.searchsorted(self._planStarts, outIndex, side="right") - 1)
-    if index < 0:
-      return None
-    segment = self.plan[index]
-    if outIndex >= segment.endFrame and index == len(self.plan) - 1:
-      return None
-    self._segment = index
-    self.progress = float(np.clip((outIndex - segment.startFrame) / max(1, segment.length), 0.0, 1.0))
-    self.mirror = segment.mirror
-    pos = segment.sourceStart + (outIndex - segment.startFrame) * segment.speed
-    return float(min(pos, self.clip.end - 1))
+    targetIdx = max(self.clip.start, min(self.clip.end - 1, int(index)))
 
-  # -- 読み込み ----------------------------------------------------------
-  def _seekTo(self, index: int) -> None:
-    """ソースフレーム index から読み直す。"""
-    if not self.cap.set(cv2.CAP_PROP_POS_FRAMES, index):
-      raise VideoError(f"動画をシークできません（フレーム {index}）: {self.info.path}")
-    self._frames.clear()
-    self._cuts.clear()
-    self._lastRead = index - 1
-    self._lastThumb = None
-    self._exhausted = False
+    if targetIdx == self._lastIdx and self._lastFrame is not None:
+      return self._lastFrame
 
-  def _markExhausted(self) -> None:
-    """想定より早く読み切ったときに、実際のフレーム数へ合わせる。"""
-    self._exhausted = True
-    actual = self._lastRead + 1
-    if actual <= self.clip.start:
-      raise VideoError(f"動画の指定範囲からフレームを 1 枚も読めません: {self.info.path}")
-    if actual < self.clip.end:
-      _warn(f"動画の実フレーム数 ({actual}) がメタデータより少ないため、使う範囲を補正します")
-      self.clip.end = actual
-      self.info.frameCount = actual
+    if targetIdx != self._cursor:
+      if 0 <= self._cursor < targetIdx and (targetIdx - self._cursor) <= 8:
+        while self._cursor < targetIdx:
+          ok, _ = self._cap.read()
+          if not ok:
+            break
+          self._cursor += 1
+      else:
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, float(targetIdx))
+        self._cursor = targetIdx
 
-  def _store(self, index: int, frame: np.ndarray) -> None:
-    """読んだフレームを出力解像度にそろえて保持し、カットを判定する。"""
-    if (frame.shape[1], frame.shape[0]) != self.size:
-      frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
-    if self.cutThreshold > 0.0:
-      thumb = _thumbnail(frame)
-      if self._lastThumb is not None and float(np.abs(thumb - self._lastThumb).mean()) > self.cutThreshold:
-        self._cuts.add(index)
-      self._lastThumb = thumb
-    self._frames[index] = frame
-    for old in [k for k in self._frames if k < index - 1]:
-      del self._frames[old]
+    ok, frame = self._cap.read()
+    if ok and frame is not None:
+      self._cursor = targetIdx + 1
+      rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+      if (rgb.shape[1], rgb.shape[0]) != self.size:
+        rgb = cv2.resize(rgb, self.size, interpolation=cv2.INTER_AREA)
+      self._lastIdx = targetIdx
+      self._lastFrame = rgb
+      return rgb
 
-  def _readNext(self) -> None:
-    """次のソースフレームを 1 枚読む。"""
-    ok, frame = self.cap.read()
-    if not ok or frame is None:
-      self._markExhausted()
-      return
-    self._lastRead += 1
-    self._store(self._lastRead, frame)
+    return self._lastFrame
 
-  def _ensureLoaded(self, index: int) -> None:
-    """ソースフレーム index と index+1 を読み込み済みにする。"""
-    if index < self._lastRead - 1 or index > self._lastRead + SEEK_AHEAD:
-      self._seekTo(index)   # ループやカットの切り替わりで位置が飛んだとき
-    last = min(index + 1, self.clip.end - 1)
-    while self._lastRead < last and not self._exhausted:
-      self._readNext()
-
-  # -- 合成 --------------------------------------------------------------
-  def _compose(self, index: int, frac: float) -> tuple[np.ndarray | None, int | None]:
-    """ソース位置 index + frac のフレームを作り、(画像, 主に使ったフレーム番号) を返す。"""
-    f0 = self._frames.get(index)
-    if f0 is None:
-      # 末尾を読み切れなかった場合は、手元にある最新のフレームで代用する
-      if not self._frames:
-        return None, None
-      latest = max(self._frames)
-      return self._frames[latest], latest
-    f1 = self._frames.get(index + 1)
-    if f1 is None or frac < BLEND_EPS:
-      return f0, index
-    shown = index if frac < NEAREST_SWITCH else index + 1
-    # カットをまたぐ 2 枚は混ぜない（二重写しになるため）
-    if self.blend and (index + 1) not in self._cuts:
-      return cv2.addWeighted(f0, 1.0 - frac, f1, frac, 0.0), shown
-    return (f0 if shown == index else f1), shown
-
-  def _crossedCut(self, shown: int) -> bool:
-    """前回の出力から今回までの間にカット（またはループの繋ぎ目）を越えたか。"""
-    last = self._lastShown
-    if last is None:
-      return False
-    if shown < last:
-      return True
-    crossed = any(last < c <= shown for c in self._cuts)
-    self._cuts = {c for c in self._cuts if c > shown}
-    return crossed
-
-  # -- 公開 API ----------------------------------------------------------
   def seekOutput(self, outIndex: int) -> None:
-    """出力フレーム outIndex から読み始められるよう、ソース動画をその位置へシークする。"""
-    self._outIndex = outIndex
-    self._lastShown = None
-    pos = self._sourcePosition(outIndex)
+    self._outIndex = max(0, int(outIndex))
+    pos = self._sourcePosition(self._outIndex)
     if pos is None:
       return
-    index = self.clip.start + int(math.floor(pos))
-    if index != self._lastRead + 1:
-      self._seekTo(index)
+    index = max(self.clip.start, min(self.clip.end - 1, int(math.floor(pos))))
+    if self._cap is not None:
+      self._cap.set(cv2.CAP_PROP_POS_FRAMES, float(index))
+      self._cursor = index
 
   def read(self) -> tuple[np.ndarray | None, bool]:
-    """次の出力フレーム (BGR) と、追跡をリセットすべきかどうかを返す。終端なら (None, False)。"""
-    previousSegment = self._segment
     pos = self._sourcePosition(self._outIndex)
     if pos is None:
       return None, False
-    index = int(math.floor(pos))
-    frac = pos - index
-    self._ensureLoaded(index)
-    frame, shown = self._compose(index, frac)
-    if frame is None:
-      return None, False
-    cut = self._crossedCut(shown) or (self.fitMode == "edit" and self._segment != previousSegment)
-    self._lastShown = shown
-    self._outIndex += 1
-    if self.mirror:
-      frame = np.ascontiguousarray(frame[:, ::-1])
-    return frame, cut
 
-  def release(self) -> None:
-    """動画ファイルを閉じる。"""
-    self.cap.release()
+    prevSegIdx = self._segIdx
+    idx0 = max(self.clip.start, min(self.clip.end - 1, int(math.floor(pos))))
+    frame0 = self._readAt(idx0)
+    if frame0 is None:
+      return None, False
+
+    outFrame = frame0
+    if self.fitMode == "stretch" and self.stretchBlend:
+      frac = pos - math.floor(pos)
+      if frac > 0.01 and idx0 + 1 < self.clip.end:
+        frame1 = self._readAt(idx0 + 1)
+        if frame1 is not None:
+          outFrame = cv2.addWeighted(frame0, 1.0 - frac, frame1, frac, 0.0)
+
+    isCut = False
+    if self.fitMode == "edit" and self.plan and self._segIdx != prevSegIdx and self._outIndex > 0:
+      isCut = True
+    elif self.cutThreshold > 0.0:
+      thumb = _thumbnail(cv2.cvtColor(outFrame, cv2.COLOR_RGB2BGR))
+      if self._prevThumb is not None and _frameDiff(self._prevThumb, thumb) > self.cutThreshold:
+        isCut = True
+      self._prevThumb = thumb
+
+    self._outIndex += 1
+    return outFrame, isCut

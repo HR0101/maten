@@ -1,6 +1,7 @@
-numpy>=1.24
-opencv-contrib-python>=4.8
-librosa>=0.10
-soundfile>=0.12
-moderngl>=5.8
-tqdm>=4.65
+numpy>=1.26,<3.0
+opencv-contrib-python>=4.9,<6.0
+librosa>=0.10,<2.0
+moderngl>=5.10,<6.0
+soundfile>=0.12,<1.0
+tqdm>=4.66,<5.0
+scipy>=1.11,<2.0
